@@ -148,7 +148,7 @@ def main():
     ap.add_argument("--sl-points", type=int, default=500)
     ap.add_argument("--tp-points", type=int, default=1000)
     ap.add_argument("--deviation", type=int, default=50)
-    ap.add_argument("--magic", type=int, default=20260917)
+    ap.add_argument("--magic", type=int, default=90000001)
     ap.add_argument("--close", action="store_true", help="平掉该品种全部持仓后退出")
     ap.add_argument("--history", action="store_true", help="打印近24小时成交记录")
     args = ap.parse_args()

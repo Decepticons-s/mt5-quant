@@ -21,7 +21,7 @@ except ImportError:
 
 TERMINAL = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
 DATA_DIR = Path(r"C:\Users\soran\AppData\Roaming\MetaQuotes\Terminal\53785E099C927DB68A545C249CDBCE06")
-MAGIC = 20260917
+MAGIC = 20260901
 
 
 def log_tail(n=8):

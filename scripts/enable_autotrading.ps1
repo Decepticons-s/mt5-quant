@@ -26,10 +26,26 @@ if (-not (Test-Path $ini)) { throw "找不到配置文件: $ini" }
 Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 3
 
-$content = Get-Content $ini -Raw
-if ($content -notmatch "\[Experts\]") {
-    Add-Content -Path $ini -Value "`r`n[Experts]`r`nAllowLiveTrading=1`r`nAllowDllImport=1`r`nEnabled=1`r`nAccount=0"
+# 读取原文件并按原编码写回（common.ini 可能是 ANSI 或 UTF-16，直接 Set-Content 会改编码）
+$bytes = [System.IO.File]::ReadAllBytes($ini)
+if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+    $enc = [System.Text.Encoding]::Unicode
+} elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+    $enc = [System.Text.Encoding]::BigEndianUnicode
+} else {
+    $enc = [System.Text.Encoding]::Default
 }
+$content = $enc.GetString($bytes)
+
+# 覆盖式写入：已存在 [Experts] 段时也要强制打开开关（旧写法只在缺失时追加，无法修复 Enabled=0）
+$block = "[Experts]`r`nAllowLiveTrading=1`r`nAllowDllImport=1`r`nEnabled=1`r`nAccount=0`r`n"
+if ($content -match "(?ms)^\[Experts\].*?(?=^\[|\z)") {
+    $content = [regex]::Replace($content, "(?ms)^\[Experts\].*?(?=^\[|\z)", { param($m) $block })
+} else {
+    $content = $content.TrimEnd() + "`r`n`r`n" + $block
+}
+[System.IO.File]::WriteAllText($ini, $content, $enc)
+Write-Host "已写入 [Experts] 开关: $ini"
 
 $exe = Get-ChildItem "C:\Program Files*" -Filter terminal64.exe -Recurse -Depth 3 -ErrorAction SilentlyContinue |
     Select-Object -First 1
