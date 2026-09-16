@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """XAUUSD 开盘区间突破（ORB）研究回测器。
 
-与 lean/XauOrbDemo 使用同一执行模型（收盘价触发、半价差点差、每日最多一笔），
-用于在本机秒级做参数扫描；最终结论必须回到 LEAN 复核。
+与 lean/XauOrbDemo 使用同一执行模型（收盘价触发、买卖价差点差、盘中止损、
+每日最多一笔），用于在本机秒级做参数扫描；最终结论必须回到 LEAN 复核。
+
+止损：入场后在 entry ± 区间宽度处挂保护性止损，盘中触及即成交（与实盘 EA 一致）。
+若要用旧的“收盘跌破区间才离场”口径，加 --no-intrabar-stop。
 
 用法:
   python orb_backtest.py --scan base        # 基线网格
@@ -41,6 +44,8 @@ class Config:
     range_end_hour: int = -1
     dd_stop_pct: float = 0.0    # >0: 回撤超过该比例后停手
     dd_cooldown_days: int = 20  # 熔断后暂停的交易日数
+    stop_at_range: bool = True  # 盘中触及 entry±区间宽度即止损(与实盘一致)
+    slippage: float = 0.0       # 每边额外滑点(价格单位)，实盘设 InpSlippagePts 上限
     start_cash: float = 10000.0
 
 
@@ -140,20 +145,27 @@ def run(days, filters, cfg: Config):
                     continue
 
             if position is not None:
-                side, entry, oz = position
+                side, entry, oz, entry_time, sl_price = position
                 reason = None
-                if (side > 0 and b.c < lo) or (side < 0 and b.c > hi):
+                if cfg.stop_at_range and ((side > 0 and b.l <= sl_price) or (side < 0 and b.h >= sl_price)):
+                    reason = "stop"
+                elif (side > 0 and b.c < lo) or (side < 0 and b.c > hi):
                     reason = "reverse"
                 elif b.dt.hour >= cfg.exit_hour:
                     reason = "eod"
                 elif b.dt.weekday() == 4 and b.dt.hour >= cfg.friday_exit_hour:
                     reason = "friday"
                 if reason:
-                    exit_price = b.c - cfg.half_spread if side > 0 else b.c + cfg.half_spread
+                    if reason == "stop":
+                        exit_price = sl_price
+                    else:
+                        exit_price = b.c - cfg.half_spread if side > 0 else b.c + cfg.half_spread
+                    exit_price -= side * cfg.slippage
                     pnl = (exit_price - entry) * oz if side > 0 else (entry - exit_price) * oz
                     cash += pnl
                     trades.append({"day": day, "side": side, "pnl": pnl, "reason": reason,
-                                   "oz": oz, "entry": entry, "exit": exit_price})
+                                   "oz": oz, "entry": entry, "exit": exit_price,
+                                   "entry_time": entry_time, "exit_time": b.dt})
                     position = None
                     break
                 continue
@@ -191,17 +203,21 @@ def run(days, filters, cfg: Config):
                 continue
 
             entry = b.c + cfg.half_spread if side > 0 else b.c - cfg.half_spread
-            position = (side, entry, oz)
+            entry += side * cfg.slippage
+            sl_price = entry - side * width
+            position = (side, entry, oz, b.dt, sl_price)
             traded = True
 
         if position is not None:
             b = bars[-1]
-            side, entry, oz = position
+            side, entry, oz, entry_time, sl_price = position
             exit_price = b.c - cfg.half_spread if side > 0 else b.c + cfg.half_spread
+            exit_price -= side * cfg.slippage
             pnl = (exit_price - entry) * oz if side > 0 else (entry - exit_price) * oz
             cash += pnl
             trades.append({"day": day, "side": side, "pnl": pnl, "reason": "carry",
-                           "oz": oz, "entry": entry, "exit": exit_price})
+                           "oz": oz, "entry": entry, "exit": exit_price,
+                           "entry_time": entry_time, "exit_time": b.dt})
             position = None
 
         peak = max(peak, cash)
@@ -283,6 +299,9 @@ def main():
     ap.add_argument("--min-range-atr", type=float, default=0.0)
     ap.add_argument("--max-range-atr", type=float, default=0.0)
     ap.add_argument("--dd-stop", type=float, default=0.0)
+    ap.add_argument("--slippage", type=float, default=0.0, help="每边额外滑点(价格单位)")
+    ap.add_argument("--no-intrabar-stop", action="store_true",
+                    help="关闭盘中止损，回到仅按收盘价离场")
     ap.add_argument("--long-only", action="store_true")
     ap.add_argument("--range-hours", type=str, default="", help="如 13-15")
     ap.add_argument("--start", default="", help="样本起始日期 YYYY-MM-DD")
@@ -336,7 +355,8 @@ def main():
         cfg = Config(composition=args.composition, exit_hour=args.exit_hour,
                      trend_ema_days=args.trend_ema, min_range_atr=args.min_range_atr,
                      max_range_atr=args.max_range_atr, dd_stop_pct=args.dd_stop,
-                     long_only=args.long_only, range_start_hour=rs, range_end_hour=re_)
+                     long_only=args.long_only, range_start_hour=rs, range_end_hour=re_,
+                     stop_at_range=not args.no_intrabar_stop, slippage=args.slippage)
         m = run(days, filters, cfg)
         print("\n" + fmt(m, "单次回测"))
         by_year = defaultdict(lambda: [None, None])

@@ -68,9 +68,16 @@ class XauOrbAlgorithm(QCAlgorithm):
         self.range_ready = False
         self.traded_today = False
         self.side = 0
+        self.stop_ticket = None
         self.peak_equity = self.Portfolio.TotalPortfolioValue
         self.paused = False
         self.cooldown = 0
+
+    def CancelStop(self):
+        """撤销尚未成交的保护性止损单。"""
+        if self.stop_ticket is not None:
+            self.Transactions.CancelOrder(self.stop_ticket)
+            self.stop_ticket = None
 
     def OnData(self, data):
         if self.symbol not in data or data[self.symbol] is None:
@@ -81,6 +88,7 @@ class XauOrbAlgorithm(QCAlgorithm):
         day = start.date()   # 用 K 线起始时间归属交易日（收盘时刻会跨日错位）
 
         if self.day != day:
+            self.CancelStop()                          # 跨日撤销遗留止损单
             if self.Portfolio[self.symbol].Invested:   # 严格日内：跨日不留仓
                 self.Liquidate(self.symbol)
                 self.side = 0
@@ -113,6 +121,7 @@ class XauOrbAlgorithm(QCAlgorithm):
             reverse = (self.side > 0 and c < self.range_low) or (self.side < 0 and c > self.range_high)
             friday_close = start.weekday() == 4 and start.hour >= self.friday_exit_hour
             if reverse or start.hour >= self.exit_hour or friday_close:
+                self.CancelStop()                      # 主动离场前撤销止损单
                 self.Liquidate(self.symbol)
                 self.side = 0
                 return
@@ -142,3 +151,9 @@ class XauOrbAlgorithm(QCAlgorithm):
         self.MarketOrder(self.symbol, oz * side)
         self.side = side
         self.traded_today = True
+
+        #--- 保护性止损：entry ∓ 区间宽度，盘中触及即离场(与实盘 EA 一致)
+        entry_price = float(self.Portfolio[self.symbol].AveragePrice or c)
+        stop_price = round(entry_price - side * stop_distance, 2)
+        ticket = self.StopMarketOrder(self.symbol, -oz * side, stop_price)
+        self.stop_ticket = ticket.OrderTicket if ticket is not None and ticket.OrderTicket else None
