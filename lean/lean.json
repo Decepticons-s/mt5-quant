@@ -1,0 +1,11 @@
+{
+    "data-folder": "data",
+    "algorithm-language": "Python",
+    "parameters": {},
+    "libraries": [],
+    "job-organization-id": "local",
+    "organization-id": "local",
+    "file-database-last-update": "09/17/2026 00:46:19",
+    "data-provider": "QuantConnect.Lean.Engine.DataFeeds.DefaultDataProvider",
+    "id": "Local"
+}
