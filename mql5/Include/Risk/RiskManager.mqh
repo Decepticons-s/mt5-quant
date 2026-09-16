@@ -5,6 +5,8 @@
 #ifndef __RISK_MANAGER_MQH__
 #define __RISK_MANAGER_MQH__
 
+#include <Utils/SymbolTools.mqh>
+
 class CRiskManager
 {
 private:
@@ -18,6 +20,8 @@ private:
    int      m_maxDailyTrades;
    int      m_maxPositions;
    double   m_maxDailyLossPct;
+   bool     m_forceMinLot;
+   bool     m_dailyLossHit;
 
    datetime m_dayStart;
    int      m_dayEntries;
@@ -37,6 +41,8 @@ public:
       m_maxDailyTrades  = 0;
       m_maxPositions    = 0;
       m_maxDailyLossPct = 0.0;
+      m_forceMinLot     = true;
+      m_dailyLossHit    = false;
       m_dayStart        = 0;
       m_dayEntries      = 0;
       m_dayProfitCache  = 0.0;
@@ -59,6 +65,8 @@ public:
       m_maxDailyTrades  = maxDailyTrades;
       m_maxPositions    = maxPositions;
       m_maxDailyLossPct = maxDailyLossPct;
+      m_forceMinLot     = true;
+      m_dailyLossHit    = false;
       m_dayStart        = 0;
       m_dayEntries      = 0;
       m_dayProfitCache  = 0.0;
@@ -66,11 +74,15 @@ public:
       return true;
    }
 
+   //--- 算出手数低于最小手数时是否按最小手数补齐(会放大风险)
+   void SetForceMinLot(const bool v) { m_forceMinLot = v; }
+
    string Symbol() const          { return m_symbol; }
-   double Point() const           { return SymbolInfoDouble(m_symbol, SYMBOL_POINT); }
-   int    SpreadPoints() const    { return (int)SymbolInfoInteger(m_symbol, SYMBOL_SPREAD); }
+   double Point() const           { return ST_Point(m_symbol); }
+   int    SpreadPoints() const    { return ST_SpreadPoints(m_symbol); }
    int    StopLossPoints() const  { return m_slPoints; }
    int    TakeProfitPoints() const{ return m_tpPoints; }
+   bool   DailyLossHit() const    { return m_dailyLossHit; }
 
    bool SpreadOK() const
    {
@@ -80,9 +92,15 @@ public:
    //--- 手数：固定手数优先，否则按风险%与止损距离反推
    double CalcLots() const
    {
+      return CalcLotsAtDistance((double)m_slPoints * Point());
+   }
+
+   //--- 按实际有效的止损距离(价格单位)计算手数，SL 被经纪商最小值放宽时也能保持风险%
+   double CalcLotsAtDistance(const double stopDistancePrice) const
+   {
       if(m_fixedLots > 0.0)
-         return NormalizeLots(m_fixedLots);
-      if(m_slPoints <= 0)
+         return ST_NormalizeLots(m_symbol, m_fixedLots, m_forceMinLot);
+      if(stopDistancePrice <= 0.0)
          return 0.0;
 
       double tickValue = SymbolInfoDouble(m_symbol, SYMBOL_TRADE_TICK_VALUE);
@@ -92,26 +110,15 @@ public:
 
       double balance    = AccountInfoDouble(ACCOUNT_BALANCE);
       double riskMoney  = balance * m_riskPercent / 100.0;
-      double lossPerLot = (m_slPoints * Point() / tickSize) * tickValue;
+      double lossPerLot = (stopDistancePrice / tickSize) * tickValue;
       if(lossPerLot <= 0.0)
          return 0.0;
-      return NormalizeLots(riskMoney / lossPerLot);
+      return ST_NormalizeLots(m_symbol, riskMoney / lossPerLot, m_forceMinLot);
    }
 
-   double NormalizeLots(double lots) const
+   double NormalizeLots(const double lots) const
    {
-      double minLot = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MIN);
-      double maxLot = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MAX);
-      double step   = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_STEP);
-      if(step <= 0.0)
-         step = 0.01;
-      lots = MathFloor(lots / step) * step;
-      if(lots < minLot)
-         lots = minLot;
-      if(lots > maxLot)
-         lots = maxLot;
-      int digits = (step >= 1.0) ? 0 : ((step >= 0.1) ? 1 : ((step >= 0.01) ? 2 : 3));
-      return NormalizeDouble(lots, digits);
+      return ST_NormalizeLots(m_symbol, lots, m_forceMinLot);
    }
 
    int CountPositions() const
@@ -127,6 +134,24 @@ public:
             count++;
       }
       return count;
+   }
+
+   //--- 本 EA 持仓的浮动盈亏(含库存费)
+   double FloatingPL() const
+   {
+      double p = 0.0;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0)
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != m_symbol)
+            continue;
+         if(PositionGetInteger(POSITION_MAGIC) != m_magic)
+            continue;
+         p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      }
+      return p;
    }
 
    datetime TodayStart() const
@@ -187,6 +212,7 @@ public:
          m_dayEntries     = CountEntriesToday();
          m_dayProfitCache = 0.0;
          m_dayProfitAtMs  = 0;
+         m_dailyLossHit   = false;
       }
 
       if(!SpreadOK())
@@ -204,9 +230,14 @@ public:
             m_dayProfitCache = CalcProfitToday();
             m_dayProfitAtMs  = now;
          }
-         double balance = AccountInfoDouble(ACCOUNT_BALANCE);
-         if(balance > 0.0 && m_dayProfitCache <= -balance * m_maxDailyLossPct / 100.0)
+         //--- 已实现 + 浮动亏损都要计入，否则浮亏可以无限扩大
+         double balance  = AccountInfoDouble(ACCOUNT_BALANCE);
+         double exposure = m_dayProfitCache + FloatingPL();
+         if(balance > 0.0 && exposure <= -balance * m_maxDailyLossPct / 100.0)
+         {
+            m_dailyLossHit = true;
             return false;
+         }
       }
       return true;
    }
